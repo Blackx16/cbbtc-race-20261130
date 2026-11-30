@@ -1,51 +1,58 @@
+import {readFileSync} from 'node:fs';
 import {runBars, type OrderInput} from './vendor/makefun-bars.ts';
 
-let fast = 0;
-let slow = 0;
-let seen = 0;
-let peak = 0;
-let cooldown = 0;
-let equityPeak = 0n;
+type TreeNode = [feature: number, threshold: number, left: number, right: number, weight: number];
+type Model = {base: number, scale: number, trees: TreeNode[][]};
+const model: Model = JSON.parse(readFileSync(new URL('./allocation.json', import.meta.url), 'utf8'));
+const closes: number[] = [];
+let previousDepth = 0;
+let highEquity = 0n;
 let stopped = false;
-const recent: number[] = [];
-let dipEntry = 0;
+
+function allocation(features: number[]): number {
+  let estimate = model.base;
+  for (const tree of model.trees) {
+    let node = tree[0];
+    while (node[0] >= 0) node = tree[features[node[0]] <= node[1] ? node[2] : node[3]];
+    estimate += node[4];
+  }
+  return Math.max(0, Math.min(1, (estimate - 0.5) * model.scale + 0.5));
+}
 
 await runBars({
-  onBatch(state): OrderInput[] {
+  onBatch(state, batch): OrderInput[] {
     const symbol = 'CBBTC';
-    const close = state.close(symbol);
-    if (close === null) return [];
-    const price = Number(close);
-    recent.push(price);
-    if (recent.length > 15) recent.shift();
-    seen += 1;
-    fast = seen === 1 ? price : fast + (price - fast) * 2 / 61;
-    slow = seen === 1 ? price : slow + (price - slow) * 2 / 121;
-    if (state.warmingUp) return [];
-    if (state.equity > equityPeak) equityPeak = state.equity;
-    if (state.equity * 100n < equityPeak * 85n) stopped = true;
-    const holding = state.positions.get(symbol);
-    if (holding) {
-      peak = Math.max(peak, price);
-      const exitDip = dipEntry > 0 && (price >= dipEntry * 1.035 || price <= dipEntry * 0.98);
-      if (stopped || exitDip || (dipEntry === 0 && price < peak * 0.99)) {
-        cooldown = 30;
-        peak = 0;
-        return [{side:'sell', symbol, qty:holding.qty, max_slippage_bps:100}];
+    const bar = batch.bars.find(b => b.symbol === symbol);
+    if (!bar) return [];
+    const close = Number(bar.c);
+    const depth = Number(bar.o_depth[0]) / 1e6;
+    closes.push(close);
+    if (closes.length > 121) closes.shift();
+    const features: number[] = [];
+    for (const span of [1, 3, 8, 20, 50, 120]) {
+      const window = closes.slice(-span - 1);
+      for (const reference of [window[0], Math.max(...window), Math.min(...window)]) {
+        features.push(10000 * (close / reference - 1));
       }
-      return [];
     }
-    peak = 0;
-    dipEntry = 0;
-    const dip = price <= Math.max(...recent) * 0.99;
-    if (cooldown > 0) { cooldown -= 1; if (!dip) return []; }
-    const breakout = seen >= 60 && fast > slow * 1.008 && price >= fast;
-    if (stopped || (!dip && !breakout)) return [];
-    if (dip) dipEntry = price;
-    const allocation = state.equity * 99n / 100n;
-    const cap = state.equity * BigInt(state.hello.caps.max_weight_bps) / 10000n;
-    const amount = [allocation, cap, state.cash * 99n / 100n].reduce((a,b) => a < b ? a : b);
-    if (amount < BigInt(state.hello.fees.min_notional_quote_units)) return [];
-    return [{side:'buy', symbol, notional_quote_units:amount, max_slippage_bps:100}];
-  }
+    features.push(10000 * (close / Number(bar.o) - 1), 10000 * (depth / (previousDepth || depth) - 1));
+    previousDepth = depth;
+    if (state.warmingUp) return [];
+    if (state.equity > highEquity) highEquity = state.equity;
+    if (state.equity * 1000n <= highEquity * 988n) stopped = true;
+    const fraction = stopped ? 0 : allocation(features);
+    const qty = state.positions.get(symbol)?.qty ?? 0n;
+    const invested = state.value(symbol, qty);
+    const target = BigInt(Math.round(Number(state.equity) * fraction));
+    const minimum = BigInt(state.hello.fees.min_notional_quote_units);
+    if (target > invested) {
+      const requested = target - invested;
+      const amount = requested < state.cash ? requested : state.cash;
+      if (amount >= minimum) return [{symbol, side:'buy', notional_quote_units:amount, max_slippage_bps:100}];
+    } else if (qty > 0n && (target === 0n || invested - target >= minimum)) {
+      const sell = target === 0n ? qty : qty * (invested - target) / invested;
+      if (sell > 0n) return [{symbol, side:'sell', qty:sell, max_slippage_bps:100}];
+    }
+    return [];
+  },
 });
